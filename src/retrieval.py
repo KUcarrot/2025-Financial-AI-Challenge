@@ -18,21 +18,18 @@ def build_index(
     identity = json.dumps([settings.embedding_model, chunks], ensure_ascii=False)
     key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     cache = directory / f"{key}.npy"
-    if cache.exists():
+    cached = cache.exists()
+    if cached:
         vectors = np.load(cache, allow_pickle=False)
     else:
         vectors = encode(encoder, chunks)
+    validate_vectors(vectors, len(chunks))
+    if not cached:
         directory.mkdir(parents=True, exist_ok=True)
         temporary = cache.with_suffix(".tmp")
         with temporary.open("wb") as stream:
             np.save(stream, vectors, allow_pickle=False)
         temporary.replace(cache)
-    if (
-        vectors.ndim != 2
-        or len(vectors) != len(chunks)
-        or not np.isfinite(vectors).all()
-    ):
-        raise ValueError(f"문서 벡터 파일을 확인하세요. {cache}")
     index = faiss.IndexFlatL2(vectors.shape[1])
     index.add(vectors)
     return index, key
@@ -42,12 +39,24 @@ def retrieve_contexts(
     questions: list[str], chunks: list[str], encoder: Any, index: Any, top_k: int
 ) -> list[str]:
     """선택지를 포함한 질문으로 검색하고 순위대로 문서 본문을 연결한다."""
-    if not chunks or top_k < 1 or index.ntotal != len(chunks):
+    import numpy as np
+
+    if not questions or not chunks or top_k < 1 or index.ntotal != len(chunks):
         raise ValueError("검색 개수 또는 인덱스의 문서 수를 확인하세요.")
     queries = encode(encoder, questions)
+    validate_vectors(queries, len(questions))
     if queries.shape[1] != index.d:
         raise ValueError("질문과 문서의 임베딩 차원이 다릅니다.")
-    _, positions = index.search(queries, min(top_k, len(chunks)))
+    count = min(top_k, len(chunks))
+    distances, positions = index.search(queries, count)
+    # FAISS의 검색 실패 표시인 -1을 Python의 마지막 원소로 해석하지 않는다.
+    if (
+        positions.shape != (len(questions), count)
+        or not np.isfinite(distances).all()
+        or (positions < 0).any()
+        or (positions >= len(chunks)).any()
+    ):
+        raise ValueError("FAISS 검색 결과의 거리 또는 문서 번호가 유효하지 않습니다.")
     return ["\n\n".join(chunks[i] for i in row) for row in positions]
 
 
@@ -62,3 +71,17 @@ def encode(encoder: Any, texts: list[str]) -> Any:
         batch_size=32,
     )
     return np.ascontiguousarray(vectors, dtype=np.float32)
+
+
+def validate_vectors(vectors: Any, rows: int) -> None:
+    """문서 캐시와 검색 입력에서 비정상 행을 미리 차단한다."""
+    import numpy as np
+
+    if (
+        vectors.ndim != 2
+        or rows < 1
+        or vectors.shape[0] != rows
+        or not np.isfinite(vectors).all()
+        or not vectors.any(axis=1).all()
+    ):
+        raise ValueError("임베딩의 행 수, 차원과 벡터 값을 확인하세요.")

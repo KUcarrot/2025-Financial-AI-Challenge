@@ -35,7 +35,8 @@ def main() -> None:
     chunks = load_chunks(args.data_dir, settings)
     multiple = sum(len(generation.split_question(q)[1]) >= 2 for q in questions)
     print(
-        f"객관식 {multiple}개, 주관식 {len(ids) - multiple}개, 문서 조각 {len(chunks)}개"
+        f"객관식 {multiple}개, 주관식 {len(ids) - multiple}개, "
+        f"문서 조각 {len(chunks)}개"
     )
     if args.check:
         return

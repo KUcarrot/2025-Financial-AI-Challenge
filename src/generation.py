@@ -14,14 +14,17 @@ DIGITS = {
     **{0xFF10 + i: str(i) for i in range(10)},
     **{0x2460 + i: str(i + 1) for i in range(20)},
 }
+OPTION = re.compile(r"^([1-9][0-9]?)(?:\s+|[.)]\s*)\S")
+ANSWER = re.compile(r"\b([1-9][0-9]?)(?=\b|번|입니다)")
 
 
 def split_question(text: str) -> tuple[str, list[str]]:
-    """원본의 숫자 접두어 규칙으로 질문 본문과 선택지를 나눈다."""
+    """연도나 수량과 구분하기 위해 번호 다음에 구분자가 있는 줄을 찾는다."""
     body, options = [], []
     for line in text.strip().split("\n"):
-        target = options if re.match(r"^\s*[1-9][0-9]?[\s\.]*", line) else body
-        target.append(line.strip())
+        line = line.strip()
+        target = options if OPTION.match(line) else body
+        target.append(line)
     return " ".join(body), options
 
 
@@ -30,7 +33,10 @@ def make_prompt(text: str, context: str, tokenizer: Any) -> str:
     question, options = split_question(text)
     prefix = f"--- 컨텍스트 ---\n{context}\n\n"
     if len(options) >= 2:
-        system = "주어진 '컨텍스트'와 '예시'를 참고하여 아래 '질문'에 대한 정답 선택지 번호만 출력하세요."
+        system = (
+            "주어진 '컨텍스트'와 '예시'를 참고하여 아래 '질문'에 대한 "
+            "정답 선택지 번호만 출력하세요."
+        )
         choices = "\n".join(options)
         user = (
             f"{prefix}{EXAMPLE}\n\n--- 실제 문제 ---\n질문: {question}"
@@ -57,9 +63,13 @@ def extract_answer(generated: str, question: str) -> str:
     text = re.sub(r"#+\s*", "", text)
     text = re.sub(r"^\s*[-\*]\s*", "", text, flags=re.MULTILINE)
     text = re.sub(r"\s+", " ", text).strip()
-    if len(split_question(question)[1]) >= 2:
-        match = re.search(r"\b([1-9][0-9]?)\b", text)
-        return match.group(1) if match else "0"
+    if not text:
+        return "미응답"
+    _, options = split_question(question)
+    if len(options) >= 2:
+        numbers = {OPTION.match(option).group(1) for option in options}
+        match = ANSWER.search(text)
+        return match.group(1) if match and match.group(1) in numbers else "0"
     return text
 
 

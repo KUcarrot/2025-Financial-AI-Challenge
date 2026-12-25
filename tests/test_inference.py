@@ -7,11 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 import main
 from config import Settings
-from src.data import read_pairs
 from src.chunking import load_chunks, split_document
-from src.generation import extract_answer, generate_answers, make_prompt
+from src.data import read_pairs
+from src.generation import extract_answer, generate_answers, make_prompt, split_question
 from src.retrieval import build_index, retrieve_contexts
 
 CHOICE = "휴관일은?\n1. 월요일\n2. 화요일"
@@ -19,6 +21,52 @@ SHORT = "대출 절차를 설명하시오."
 
 
 class InferenceTests(unittest.TestCase):
+    def test_numeric_question_and_answer_formats(self):
+        question = "2023년 휴관일은?\n1 월요일\n2 화요일"
+        self.assertEqual(split_question(question)[0], "2023년 휴관일은?")
+        for output, expected in [
+            ("①번", "1"),
+            ("정답은 ２번입니다.", "2"),
+            ("2입니다.", "2"),
+            ("보기 6", "0"),
+            ("12번", "0"),
+            ("2023년 기준 2번", "2"),
+        ]:
+            with self.subTest(output=output):
+                self.assertEqual(extract_answer(output, question), expected)
+
+    def test_formatting_only(self):
+        for text in ("**", "###", "- **", "  "):
+            self.assertEqual(extract_answer(text, SHORT), "미응답")
+
+    def test_invalid_embeddings(self):
+        encoder = Mock()
+        index = Mock(ntotal=2, d=2)
+        with tempfile.TemporaryDirectory() as folder:
+            for invalid in (
+                [[np.nan, 1]],
+                [[0, np.inf]],
+                [[0, 0]],
+                [[1, 0], [1, 0]],
+                [1, 2],
+            ):
+                encoder.encode.return_value = invalid
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    build_index(["a"], encoder, Settings(), Path(folder))
+                with self.assertRaises(ValueError):
+                    retrieve_contexts(["q"], ["a", "b"], encoder, index, 1)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            index.search.assert_not_called()
+
+    def test_invalid_search_results(self):
+        encoder = Mock()
+        encoder.encode.return_value = [[0, 1]]
+        index = Mock(ntotal=2, d=2)
+        for position in (-1, 2):
+            index.search.return_value = (np.array([[1.0]]), np.array([[position]]))
+            with self.assertRaises(ValueError):
+                retrieve_contexts(["q"], ["a", "b"], encoder, index, 1)
+
     def test_submission_pipeline(self):
         """두 모델만 대체해 실제 FAISS 검색과 실행 폴더 생성을 검증한다."""
         with tempfile.TemporaryDirectory() as name:
