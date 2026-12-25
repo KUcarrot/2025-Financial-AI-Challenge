@@ -1,12 +1,13 @@
 """금융보안 문항을 읽고 관련 조문을 검색해 대회 제출 파일을 만든다."""
 
 import argparse
+import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from config import DATA, INDEX, RESULTS, Settings
+from config import DATA, INDEX, RESULTS, Settings, resolve_revision
 from src import data, generation, retrieval
 from src.chunking import load_chunks
 
@@ -27,6 +28,8 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=defaults.batch_size)
     parser.add_argument("--top-k", type=int, default=defaults.top_k)
     parser.add_argument("--max-new-tokens", type=int, default=defaults.max_new_tokens)
+    parser.add_argument("--embedding-revision", default=defaults.embedding_revision)
+    parser.add_argument("--language-revision", default=defaults.language_revision)
     args = parser.parse_args()
     if min(args.batch_size, args.top_k, args.max_new_tokens) < 1:
         parser.error("배치 크기, 검색 개수와 생성 한도는 양수여야 합니다.")
@@ -54,13 +57,32 @@ def main() -> None:
     import torch
     from sentence_transformers import SentenceTransformer
 
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("Midm 추론에는 BF16을 지원하는 CUDA GPU가 필요합니다.")
+    hashes = data.input_hashes(args.data_dir)
+    settings = replace(
+        settings,
+        embedding_revision=resolve_revision(
+            settings.embedding_model, args.embedding_revision
+        ),
+        language_revision=resolve_revision(
+            settings.language_model, args.language_revision
+        ),
+    )
     generation.set_seed(settings.seed)
-    encoder = SentenceTransformer(settings.embedding_model, device="cuda")
+    encoder = SentenceTransformer(
+        settings.embedding_model, revision=settings.embedding_revision, device="cuda"
+    )
     index, key = retrieval.build_index(chunks, encoder, settings, INDEX)
 
     # 4. Retrieval
     contexts = retrieval.retrieve_contexts(
-        questions, chunks, encoder, index, settings.top_k
+        questions,
+        chunks,
+        encoder,
+        index,
+        settings.top_k,
+        batch_size=settings.embedding_batch_size,
     )
     del encoder, index
     torch.cuda.empty_cache()
@@ -69,15 +91,34 @@ def main() -> None:
     pipe = generation.load_pipeline(settings)
     run = RESULTS / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run.mkdir(parents=True, exist_ok=False)
-    metadata = {**asdict(settings), "index_key": key, "rows": len(ids)}
+    metadata = {
+        **asdict(settings),
+        "index_key": key,
+        "rows": len(ids),
+        "chunks": len(chunks),
+        "input_sha256": hashes,
+        "versions": data.runtime_versions(),
+        "generation_defaults": pipe.generation_config.to_dict(),
+    }
     (run / "config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     answers = generation.generate_answers(
         pipe, questions, contexts, settings, ids=ids, log_path=run / "answers.jsonl"
     )
 
     # 6. Export
-    data.save_submission(run / "submission.csv", ids, answers)
-    print(f"저장 완료 {run / 'submission.csv'}")
+    submission = run / "submission.csv"
+    data.save_submission(submission, ids, answers)
+    summary = {
+        "submission_sha256": hashlib.sha256(submission.read_bytes()).hexdigest(),
+        "unanswered": [uid for uid, answer in zip(ids, answers) if answer == "미응답"],
+        "invalid_choices": [
+            uid
+            for uid, question, answer in zip(ids, questions, answers)
+            if answer == "0" and len(generation.split_question(question)[1]) >= 2
+        ],
+    }
+    (run / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"저장 완료 {submission}")
 
 
 if __name__ == "__main__":

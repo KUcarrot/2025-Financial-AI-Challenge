@@ -15,14 +15,17 @@ def build_index(
     import faiss
     import numpy as np
 
-    identity = json.dumps([settings.embedding_model, chunks], ensure_ascii=False)
+    identity = json.dumps(
+        [settings.embedding_model, settings.embedding_revision, chunks],
+        ensure_ascii=False,
+    )
     key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     cache = directory / f"{key}.npy"
     cached = cache.exists()
     if cached:
         vectors = np.load(cache, allow_pickle=False)
     else:
-        vectors = encode(encoder, chunks)
+        vectors = encode(encoder, chunks, settings.embedding_batch_size)
     validate_vectors(vectors, len(chunks))
     if not cached:
         directory.mkdir(parents=True, exist_ok=True)
@@ -36,14 +39,20 @@ def build_index(
 
 
 def retrieve_contexts(
-    questions: list[str], chunks: list[str], encoder: Any, index: Any, top_k: int
+    questions: list[str],
+    chunks: list[str],
+    encoder: Any,
+    index: Any,
+    top_k: int,
+    *,
+    batch_size: int = Settings().embedding_batch_size,
 ) -> list[str]:
     """선택지를 포함한 질문으로 검색하고 순위대로 문서 본문을 연결한다."""
     import numpy as np
 
     if not questions or not chunks or top_k < 1 or index.ntotal != len(chunks):
         raise ValueError("검색 개수 또는 인덱스의 문서 수를 확인하세요.")
-    queries = encode(encoder, questions)
+    queries = encode(encoder, questions, batch_size)
     validate_vectors(queries, len(questions))
     if queries.shape[1] != index.d:
         raise ValueError("질문과 문서의 임베딩 차원이 다릅니다.")
@@ -60,7 +69,7 @@ def retrieve_contexts(
     return ["\n\n".join(chunks[i] for i in row) for row in positions]
 
 
-def encode(encoder: Any, texts: list[str]) -> Any:
+def encode(encoder: Any, texts: list[str], batch_size: int) -> Any:
     """대회 때 사용한 임베딩 래퍼처럼 줄바꿈을 공백으로 바꾸고 정규화한다."""
     import numpy as np
 
@@ -68,7 +77,7 @@ def encode(encoder: Any, texts: list[str]) -> Any:
         [text.replace("\n", " ") for text in texts],
         normalize_embeddings=True,
         convert_to_numpy=True,
-        batch_size=32,
+        batch_size=batch_size,
     )
     return np.ascontiguousarray(vectors, dtype=np.float32)
 

@@ -123,21 +123,22 @@ def load_pipeline(settings: Settings) -> Any:
         pipeline,
     )
 
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-        raise RuntimeError("Midm 추론에는 BF16을 지원하는 CUDA GPU가 필요합니다.")
     tokenizer = AutoTokenizer.from_pretrained(
-        settings.language_model, padding_side="left"
+        settings.language_model,
+        revision=settings.language_revision,
+        padding_side="left",
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(
         settings.language_model,
+        revision=settings.language_revision,
         device_map="auto",
         torch_dtype=torch.bfloat16,
         quantization_config=BitsAndBytesConfig(
             load_in_4bit=True,
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=settings.double_quantization,
+            bnb_4bit_quant_type=settings.quantization_type,
             bnb_4bit_compute_dtype=torch.bfloat16,
         ),
     )

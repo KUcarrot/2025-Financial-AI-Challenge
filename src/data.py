@@ -1,7 +1,12 @@
 """대회 입력과 제출 양식을 확인하고 답변을 CSV로 저장한다."""
 
 import csv
+import hashlib
+import platform
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+
+from config import ROOT
 
 
 def read_pairs(
@@ -48,3 +53,34 @@ def save_submission(path: Path, ids: list[str], answers: list[str]) -> None:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["ID", "Answer"])
         writer.writerows(zip(ids, answers))
+
+
+def input_hashes(folder: Path) -> dict[str, str]:
+    """실행을 비교할 수 있도록 로컬 절대 경로 없이 입력 파일을 식별한다."""
+    files = [folder / "test.csv", folder / "sample_submission.csv"]
+    order = folder / "source_order.txt"
+    if order.exists():
+        files.append(order)
+    files.extend(sorted((folder / "knowledge_base").glob("*.txt")))
+    return {
+        path.relative_to(folder).as_posix(): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        for path in files
+        if path.is_file()
+    }
+
+
+def runtime_versions() -> dict[str, str]:
+    """설치 요구사항과 구분해 현재 실행 환경의 실제 패키지 버전을 기록한다."""
+    versions = {"python": platform.python_version()}
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    for line in requirements.splitlines():
+        if "==" not in line or line.startswith("#"):
+            continue
+        package = line.split("==", 1)[0]
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = "not installed"
+    return versions

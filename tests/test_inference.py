@@ -1,5 +1,6 @@
 """가상 문항과 벡터로 문서 검색, 프롬프트 및 정답 추출을 검증한다."""
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -10,13 +11,14 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import main
-from config import Settings
+from config import Settings, resolve_revision
 from src.chunking import load_chunks, split_document
 from src.data import read_pairs
 from src.generation import (
     extract_answer,
     fit_prompt,
     generate_answers,
+    load_pipeline,
     make_prompt,
     split_question,
 )
@@ -30,6 +32,7 @@ def mock_pipeline() -> Mock:
     """토큰 하나를 문자 하나로 계산해 모델 없이 길이 제한을 검사한다."""
     pipe = Mock()
     pipe.model.config.max_position_embeddings = 4096
+    pipe.generation_config.to_dict.return_value = {"do_sample": False}
     pipe.tokenizer.model_max_length = 8192
     pipe.tokenizer.apply_chat_template.side_effect = (
         lambda messages, **kwargs: messages[-1]["content"]
@@ -39,6 +42,31 @@ def mock_pipeline() -> Mock:
 
 
 class InferenceTests(unittest.TestCase):
+    def test_midm_and_tokenizer_use_same_revision(self):
+        modules = Mock()
+        settings = Settings()
+        with patch.dict(sys.modules, {"torch": Mock(), "transformers": modules}):
+            load_pipeline(settings)
+        for loader in (modules.AutoTokenizer, modules.AutoModelForCausalLM):
+            call = loader.from_pretrained.call_args
+            self.assertEqual(call.args, (settings.language_model,))
+            self.assertEqual(call.kwargs["revision"], settings.language_revision)
+        options = modules.BitsAndBytesConfig.call_args.kwargs
+        self.assertTrue(options["load_in_4bit"])
+        self.assertTrue(options["bnb_4bit_use_double_quant"])
+        self.assertEqual(options["bnb_4bit_quant_type"], "nf4")
+
+    def test_revision_lock(self):
+        commit = "a" * 40
+        with patch("huggingface_hub.hf_hub_download") as download:
+            download.return_value = f"snapshots/{commit}/config.json"
+            self.assertEqual(resolve_revision("example", "main"), commit)
+            self.assertEqual(resolve_revision("example", commit), commit)
+            download.assert_called_once()
+            download.return_value = "cache/unknown/config.json"
+            with self.assertRaises(ValueError):
+                resolve_revision("example", "unknown")
+
     def test_prompt_budget(self):
         tokenizer = mock_pipeline().tokenizer
         full = make_prompt(CHOICE, "근거", tokenizer)
@@ -149,6 +177,9 @@ class InferenceTests(unittest.TestCase):
                 patch.object(sys, "argv", ["main.py", "--data-dir", name]),
                 patch.object(main, "RESULTS", root / "results"),
                 patch.object(main, "INDEX", root / "index"),
+                patch.object(
+                    main, "resolve_revision", side_effect=["a" * 40, "b" * 40]
+                ),
                 patch.object(main.generation, "set_seed"),
                 patch.object(main.generation, "load_pipeline", return_value=pipe),
             ):
@@ -161,6 +192,23 @@ class InferenceTests(unittest.TestCase):
             metadata = json.loads((run / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["rows"], 2)
             self.assertEqual(metadata["top_k"], 1)
+            self.assertEqual(metadata["embedding_revision"], "a" * 40)
+            self.assertEqual(metadata["language_revision"], "b" * 40)
+            self.assertEqual(
+                models.SentenceTransformer.call_args.kwargs["revision"], "a" * 40
+            )
+            self.assertEqual(
+                metadata["input_sha256"]["test.csv"],
+                hashlib.sha256((root / "test.csv").read_bytes()).hexdigest(),
+            )
+            self.assertIn("python", metadata["versions"])
+            summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                summary["submission_sha256"],
+                hashlib.sha256((run / "submission.csv").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(summary["unanswered"], [])
+            self.assertEqual(summary["invalid_choices"], [])
 
     def test_articles(self):
         text = "머리말\n제1조(목적)\n본문\n제2조의2 (휴관일)\n화요일"
@@ -213,6 +261,10 @@ class InferenceTests(unittest.TestCase):
             )
             _, updated = build_index(chunks[::-1], encoder, Settings(), folder)
             self.assertNotEqual(key, updated)
+            _, revised = build_index(
+                chunks, encoder, Settings(embedding_revision="a" * 40), folder
+            )
+            self.assertNotEqual(key, revised)
 
     def test_prompt(self):
         tokenizer = Mock()
