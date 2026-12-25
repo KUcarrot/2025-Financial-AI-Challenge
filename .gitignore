@@ -1,0 +1,13 @@
+# Only the implementation, tests and documentation belong in this repository.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/config.py
+!/main.py
+!/src/
+/src/*
+!/src/*.py
+!/tests/
+/tests/*
+!/tests/test_*.py
