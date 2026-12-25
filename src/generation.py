@@ -1,7 +1,10 @@
 """Midm에 전달할 문항별 메시지를 구성하고 제출 답변을 추출한다."""
 
+import json
 import random
 import re
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 from config import Settings
@@ -53,6 +56,30 @@ def make_prompt(text: str, context: str, tokenizer: Any) -> str:
         tokenize=False,
         add_generation_prompt=True,
     )
+
+
+def fit_prompt(
+    question: str, context: str, tokenizer: Any, budget: int
+) -> tuple[str, bool]:
+    """입력 한도를 넘을 때에만 문맥의 뒤를 줄이고 질문과 선택지는 보존한다."""
+    prompt = make_prompt(question, context, tokenizer)
+    if len(tokenizer.encode(prompt, verbose=False)) <= budget:
+        return prompt, False
+
+    best = make_prompt(question, "", tokenizer)
+    if len(tokenizer.encode(best, verbose=False)) > budget:
+        raise ValueError("질문과 선택지만으로도 모델의 입력 한도를 넘습니다.")
+
+    # 토큰 경계에서 한글이 깨지지 않도록 원문을 자른 뒤 전체 메시지를 다시 센다.
+    left, right = 0, len(context)
+    while left + 1 < right:
+        middle = (left + right) // 2
+        candidate = make_prompt(question, context[:middle], tokenizer)
+        if len(tokenizer.encode(candidate, verbose=False)) <= budget:
+            left, best = middle, candidate
+        else:
+            right = middle
+    return best, True
 
 
 def extract_answer(generated: str, question: str) -> str:
@@ -118,23 +145,65 @@ def load_pipeline(settings: Settings) -> Any:
 
 
 def generate_answers(
-    pipe: Any, questions: list[str], contexts: list[str], settings: Settings
+    pipe: Any,
+    questions: list[str],
+    contexts: list[str],
+    settings: Settings,
+    *,
+    ids: list[str] | None = None,
+    log_path: Path | None = None,
 ) -> list[str]:
-    """검색 결과와 질문의 순서를 유지하면서 배치 단위로 답변을 생성한다."""
-    prompts = [
-        make_prompt(q, context, pipe.tokenizer)
-        for q, context in zip(questions, contexts, strict=True)
+    """문항 순서대로 생성하고 완료된 배치의 원시 응답을 로컬에 남긴다."""
+    if ids is None:
+        ids = [str(i) for i in range(len(questions))]
+    if len(ids) != len(questions) or len(questions) != len(contexts):
+        raise ValueError("문항 ID, 질문 및 검색 문맥의 개수가 다릅니다.")
+    limits = [
+        getattr(pipe.model.config, "max_position_embeddings", None),
+        getattr(pipe.tokenizer, "model_max_length", None),
     ]
-    outputs = pipe(
-        prompts,
-        batch_size=settings.batch_size,
-        max_new_tokens=settings.max_new_tokens,
-        temperature=settings.temperature,
-        top_p=settings.top_p,
-        return_full_text=False,
-    )
+    limit = min((n for n in limits if isinstance(n, int) and 0 < n < 10**9), default=0)
+    budget = limit - settings.max_new_tokens
+    if budget <= 0:
+        raise ValueError("모델의 입력 한도와 최대 생성 토큰 수를 확인하세요.")
+
     answers = []
-    for question, result in zip(questions, outputs, strict=True):
-        text = result[0].get("generated_text", "") if result else ""
-        answers.append(extract_answer(text, question))
+    log = log_path.open("x", encoding="utf-8") if log_path else nullcontext()
+    with log as stream:
+        for start in range(0, len(questions), settings.batch_size):
+            end = min(start + settings.batch_size, len(questions))
+            prompts, shortened = [], []
+            for i in range(start, end):
+                try:
+                    prompt, cut = fit_prompt(
+                        questions[i], contexts[i], pipe.tokenizer, budget
+                    )
+                except ValueError as error:
+                    raise ValueError(f"{ids[i]} {error}") from error
+                prompts.append(prompt)
+                shortened.append(cut)
+            outputs = pipe(
+                prompts,
+                batch_size=settings.batch_size,
+                max_new_tokens=settings.max_new_tokens,
+                temperature=settings.temperature,
+                top_p=settings.top_p,
+                return_full_text=False,
+            )
+            for i, result, cut in zip(
+                range(start, end), outputs, shortened, strict=True
+            ):
+                text = result[0].get("generated_text", "") if result else ""
+                answer = extract_answer(text, questions[i])
+                answers.append(answer)
+                if stream:
+                    record = {
+                        "id": ids[i],
+                        "raw": text,
+                        "answer": answer,
+                        "context_shortened": cut,
+                    }
+                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if stream:
+                stream.flush()
     return answers

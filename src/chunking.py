@@ -36,14 +36,15 @@ def load_chunks(data_dir: Path, settings: Settings) -> list[str]:
 
 
 def split_document(text: str, settings: Settings) -> list[str]:
-    """원본 규칙대로 첫 조문 앞의 머리말을 제외하고 제목과 본문을 묶는다."""
+    """조문 제목과 본문을 묶고, 선택한 경우 첫 조문 앞의 텍스트도 분할한다."""
     parts = ARTICLE.split(text)
-    if len(parts) > 1:
-        return [(title + body).strip() for title, body in zip(parts[1::2], parts[2::2])]
+    articles = [(title + body).strip() for title, body in zip(parts[1::2], parts[2::2])]
+    if articles and (not settings.include_preamble or not parts[0].strip()):
+        return articles
 
     from langchain_text_splitters import RecursiveCharacterTextSplitter
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap
     )
-    return splitter.split_text(text)
+    return splitter.split_text(parts[0]) + articles

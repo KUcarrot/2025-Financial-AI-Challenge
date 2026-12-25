@@ -17,6 +17,7 @@ class Settings:
     language_model: str = "K-intelligence/Midm-2.0-Base-Instruct"
     chunk_size: int = 1000
     chunk_overlap: int = 100
+    include_preamble: bool = False
     top_k: int = 1
     # 제출 파일명의 2048을 생성 한도로 해석한 값이다.
     max_new_tokens: int = 2048

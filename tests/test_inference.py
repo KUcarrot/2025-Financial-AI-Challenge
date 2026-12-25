@@ -13,14 +13,64 @@ import main
 from config import Settings
 from src.chunking import load_chunks, split_document
 from src.data import read_pairs
-from src.generation import extract_answer, generate_answers, make_prompt, split_question
+from src.generation import (
+    extract_answer,
+    fit_prompt,
+    generate_answers,
+    make_prompt,
+    split_question,
+)
 from src.retrieval import build_index, retrieve_contexts
 
 CHOICE = "휴관일은?\n1. 월요일\n2. 화요일"
 SHORT = "대출 절차를 설명하시오."
 
 
+def mock_pipeline() -> Mock:
+    """토큰 하나를 문자 하나로 계산해 모델 없이 길이 제한을 검사한다."""
+    pipe = Mock()
+    pipe.model.config.max_position_embeddings = 4096
+    pipe.tokenizer.model_max_length = 8192
+    pipe.tokenizer.apply_chat_template.side_effect = (
+        lambda messages, **kwargs: messages[-1]["content"]
+    )
+    pipe.tokenizer.encode.side_effect = lambda prompt, **kwargs: list(prompt)
+    return pipe
+
+
 class InferenceTests(unittest.TestCase):
+    def test_prompt_budget(self):
+        tokenizer = mock_pipeline().tokenizer
+        full = make_prompt(CHOICE, "근거", tokenizer)
+        self.assertEqual(
+            fit_prompt(CHOICE, "근거", tokenizer, len(full)), (full, False)
+        )
+        short, cut = fit_prompt(CHOICE, "근거" * 500, tokenizer, len(full))
+        self.assertTrue(cut)
+        self.assertEqual(short, full)
+        with self.assertRaises(ValueError):
+            fit_prompt(CHOICE, "", tokenizer, 1)
+
+    def test_interrupted_generation(self):
+        pipe = mock_pipeline()
+        pipe.side_effect = [[[{"generated_text": "**"}]], RuntimeError("중단")]
+        with tempfile.TemporaryDirectory() as name:
+            log = Path(name) / "answers.jsonl"
+            with self.assertRaisesRegex(RuntimeError, "중단"):
+                generate_answers(
+                    pipe,
+                    [SHORT, CHOICE],
+                    ["가" * 5000, "나"],
+                    Settings(),
+                    ids=["A", "B"],
+                    log_path=log,
+                )
+            record = json.loads(log.read_text(encoding="utf-8"))
+            self.assertEqual(record["id"], "A")
+            self.assertEqual(record["raw"], "**")
+            self.assertEqual(record["answer"], "미응답")
+            self.assertTrue(record["context_shortened"])
+
     def test_numeric_question_and_answer_formats(self):
         question = "2023년 휴관일은?\n1 월요일\n2 화요일"
         self.assertEqual(split_question(question)[0], "2023년 휴관일은?")
@@ -87,9 +137,11 @@ class InferenceTests(unittest.TestCase):
                 [1, 0],
                 [0, 1],
             ]
-            pipe = Mock(
-                return_value=[[{"generated_text": "②"}], [{"generated_text": "신청서"}]]
-            )
+            pipe = mock_pipeline()
+            pipe.side_effect = [
+                [[{"generated_text": "②"}]],
+                [[{"generated_text": "신청서"}]],
+            ]
             with (
                 patch.dict(
                     sys.modules, {"torch": Mock(), "sentence_transformers": models}
@@ -115,6 +167,10 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(
             split_document(text, Settings()),
             ["제1조(목적)\n본문", "제2조의2 (휴관일)\n화요일"],
+        )
+        self.assertEqual(
+            split_document(text, Settings(include_preamble=True)),
+            ["머리말", *split_document(text, Settings())],
         )
 
     def test_fallback_overlap(self):
@@ -168,12 +224,14 @@ class InferenceTests(unittest.TestCase):
             self.assertEqual("--- 선택지 ---" in user["content"], question == CHOICE)
 
     def test_generation(self):
-        pipe = Mock()
+        pipe = mock_pipeline()
         pipe.return_value = [
             [{"generated_text": "**②**"}],
             [{"generated_text": "# 절차\n- 신청"}],
         ]
-        answers = generate_answers(pipe, [CHOICE, SHORT], ["가", "나"], Settings())
+        answers = generate_answers(
+            pipe, [CHOICE, SHORT], ["가", "나"], Settings(batch_size=2)
+        )
         self.assertEqual(answers, ["2", "절차 신청"])
         self.assertEqual(pipe.call_args.kwargs["max_new_tokens"], 2048)
         self.assertFalse(pipe.call_args.kwargs["return_full_text"])
